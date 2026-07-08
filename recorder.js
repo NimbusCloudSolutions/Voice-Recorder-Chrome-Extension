@@ -3,11 +3,14 @@ const stopButton = document.getElementById("stopButton");
 const statusText = document.getElementById("statusText");
 const audioPreview = document.getElementById("audioPreview");
 const downloadLink = document.getElementById("downloadLink");
+const transcriptPanel = document.getElementById("transcriptPanel");
+const transcriptText = document.getElementById("transcriptText");
 const recorder = document.querySelector(".recorder");
 const timerText = document.getElementById("timerText");
 const urlParams = new URLSearchParams(window.location.search);
 const sourceTabId = Number(urlParams.get("sourceTabId"));
 const tabTitle = urlParams.get("tabTitle");
+const TRANSCRIPTION_ENDPOINT = "http://localhost:3000/transcribe";
 
 let mediaRecorder;
 let tabAudioStream;
@@ -77,6 +80,8 @@ const resetRecordingResult = () => {
   downloadLink.hidden = true;
   downloadLink.removeAttribute("href");
   downloadLink.removeAttribute("download");
+  transcriptPanel.hidden = true;
+  transcriptText.textContent = "";
   resetTimer();
 };
 
@@ -177,6 +182,53 @@ const createRecordingPreview = () => {
   downloadLink.href = currentRecordingUrl;
   downloadLink.download = `tab-and-mic-recording-${Date.now()}.${fileExtension}`;
   downloadLink.hidden = false;
+
+  return recordingBlob;
+};
+
+const getTranscriptFromResponse = (data) => {
+  if (typeof data?.transcript === "string") {
+    return data.transcript;
+  }
+
+  const deepgramTranscript = data?.results?.channels?.[0]?.alternatives?.[0]?.transcript;
+
+  if (typeof deepgramTranscript === "string") {
+    return deepgramTranscript;
+  }
+
+  return "";
+};
+
+const showTranscript = (transcript) => {
+  transcriptText.textContent = transcript || "No transcript text was returned.";
+  transcriptPanel.hidden = false;
+};
+
+const sendRecordingForTranscription = async (recordingBlob) => {
+  setStatus("Sending recording for transcription...");
+
+  const formData = new FormData();
+  formData.append("audio", recordingBlob, "tab-and-mic-recording.webm");
+
+  if (tabTitle) {
+    formData.append("sourceTitle", tabTitle);
+  }
+
+  const response = await fetch(TRANSCRIPTION_ENDPOINT, {
+    method: "POST",
+    body: formData
+  });
+
+  if (!response.ok) {
+    throw new Error(`Transcription request failed with ${response.status}`);
+  }
+
+  const data = await response.json();
+  const transcript = getTranscriptFromResponse(data);
+
+  showTranscript(transcript);
+  setStatus("Transcript ready.");
 };
 
 const startRecording = async () => {
@@ -225,10 +277,14 @@ const startRecording = async () => {
       stopTimer();
       setRecordingState(false);
       stopCapturedAudio();
-      createRecordingPreview();
+      const recordingBlob = createRecordingPreview();
       startButton.disabled = false;
       stopButton.disabled = true;
       setStatus("Recording ready.");
+      sendRecordingForTranscription(recordingBlob).catch((error) => {
+        setStatus("Could not send recording for transcription. Is the backend running?");
+        console.error("Unable to transcribe recording:", error);
+      });
     });
 
     mediaRecorder.start();

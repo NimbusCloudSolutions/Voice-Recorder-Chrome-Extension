@@ -1,0 +1,29 @@
+{
+  "name": "voice-recorder-chrome-extension",
+  "version": "1.0.0",
+  "description": "Chrome extension and local backend for recording tab and microphone audio.",
+  "main": "server.js",
+  "scripts": {
+    "server": "node server.js",
+    "start": "node server.js",
+    "test": "node --check server.js && node --check background.js && node --check recorder.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NimbusCloudSolutions/Voice-Recorder-Chrome-Extension.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/NimbusCloudSolutions/Voice-Recorder-Chrome-Extension/issues"
+  },
+  "homepage": "https://github.com/NimbusCloudSolutions/Voice-Recorder-Chrome-Extension#readme",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "multer": "^2.2.0"
+  }
+}
