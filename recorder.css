@@ -1,0 +1,278 @@
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  display: grid;
+  min-width: 420px;
+  min-height: 100vh;
+  margin: 0;
+  padding: 20px;
+  place-items: center;
+  color: #0f172a;
+  font-family: Inter, Arial, sans-serif;
+  background: #eef2f7;
+}
+
+.recorder {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: min(380px, 100%);
+  padding: 22px 20px 18px;
+  border: 1px solid #dfe7f2;
+  border-radius: 16px;
+  background: #ffffff;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+}
+
+.recorder__header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.recorder__icon {
+  width: 44px;
+  height: 44px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  transition: box-shadow 180ms ease, transform 180ms ease;
+}
+
+.recorder.is-recording .recorder__icon {
+  animation: micPulse 1.6s ease-in-out infinite;
+  box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.28);
+}
+
+h1 {
+  margin: 0 0 3px;
+  font-size: 18px;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+}
+
+p {
+  margin: 0;
+  color: #64748b;
+  font-size: 14px;
+}
+
+.recorder__status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.recorder__status-dot {
+  display: none;
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: #ef4444;
+}
+
+.recorder.is-recording .recorder__status-dot {
+  display: block;
+  animation: statusBlink 1s ease-in-out infinite;
+}
+
+.recorder__meter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 58px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: #f8fafc;
+}
+
+.recorder__waveform {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+}
+
+.recorder__waveform span {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #cbd7e6;
+  transition: height 160ms ease, background 160ms ease;
+}
+
+.recorder.is-recording .recorder__waveform span {
+  animation: waveformLevel 1s ease-in-out infinite;
+  background: #3b82f6;
+}
+
+.recorder.is-recording .recorder__waveform span:nth-child(1) {
+  height: 13px;
+  animation-delay: 0ms;
+}
+
+.recorder.is-recording .recorder__waveform span:nth-child(2) {
+  height: 8px;
+  animation-delay: 120ms;
+}
+
+.recorder.is-recording .recorder__waveform span:nth-child(3) {
+  height: 18px;
+  animation-delay: 240ms;
+}
+
+.recorder.is-recording .recorder__waveform span:nth-child(4) {
+  height: 26px;
+  animation-delay: 360ms;
+}
+
+.recorder.is-recording .recorder__waveform span:nth-child(5) {
+  height: 17px;
+  animation-delay: 480ms;
+}
+
+#timerText {
+  color: #0f172a;
+  font-family: "Courier New", monospace;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.recorder__controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+button,
+a {
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+button {
+  border: 0;
+  min-height: 40px;
+  padding: 10px 14px;
+  color: #ffffff;
+  cursor: pointer;
+  background: #1a73e8;
+}
+
+button:hover:not(:disabled) {
+  background: #1558b0;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  color: #94a3b8;
+  opacity: 1;
+  background: #e2e8f0;
+}
+
+.recorder__button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+}
+
+.recorder__button--start {
+  background: #2563eb;
+}
+
+.recorder__button--start:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+
+.recorder__button--stop {
+  background: #ef4444;
+}
+
+.recorder__button--stop:hover:not(:disabled) {
+  background: #dc2626;
+}
+
+.recorder__button-icon {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.recorder__button-icon--play {
+  width: 0;
+  height: 0;
+  border-top: 6px solid transparent;
+  border-bottom: 6px solid transparent;
+  border-left: 9px solid currentColor;
+}
+
+.recorder__button-icon--stop {
+  border: 2px solid currentColor;
+  border-radius: 2px;
+}
+
+.recorder__result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: -2px;
+}
+
+audio {
+  width: 100%;
+}
+
+a {
+  display: block;
+  padding: 10px 12px;
+  color: #1a73e8;
+  text-align: center;
+  text-decoration: none;
+  background: #e8f0fe;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+@keyframes micPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.28);
+  }
+
+  50% {
+    box-shadow: 0 0 0 8px rgba(37, 99, 235, 0);
+  }
+}
+
+@keyframes statusBlink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes waveformLevel {
+  0%,
+  100% {
+    transform: scaleY(0.55);
+  }
+
+  50% {
+    transform: scaleY(1);
+  }
+}

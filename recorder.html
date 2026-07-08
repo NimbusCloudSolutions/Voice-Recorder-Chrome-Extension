@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Voice Recorder</title>
+    <link rel="stylesheet" href="recorder.css">
+  </head>
+  <body>
+    <main class="recorder">
+      <header class="recorder__header">
+        <img class="recorder__icon" src="icons/blue-mic-48.png" alt="">
+        <div>
+          <h1>Tab + Mic Recorder</h1>
+          <p class="recorder__status" aria-live="polite">
+            <span class="recorder__status-dot" aria-hidden="true"></span>
+            <span id="statusText">Ready to record tab and microphone audio.</span>
+          </p>
+        </div>
+      </header>
+
+      <section class="recorder__meter" aria-label="Recording timer">
+        <div class="recorder__waveform" aria-hidden="true">
+          <span></span>
+          <span></span>
+          <span></span>
+          <span></span>
+          <span></span>
+        </div>
+        <time id="timerText" datetime="PT0S">00:00</time>
+      </section>
+
+      <div class="recorder__controls">
+        <button id="startButton" class="recorder__button recorder__button--start" type="button">
+          <span class="recorder__button-icon recorder__button-icon--play" aria-hidden="true"></span>
+          Start
+        </button>
+        <button id="stopButton" class="recorder__button recorder__button--stop" type="button" disabled>
+          <span class="recorder__button-icon recorder__button-icon--stop" aria-hidden="true"></span>
+          Stop
+        </button>
+      </div>
+
+      <section class="recorder__result" aria-label="Recording result">
+        <audio id="audioPreview" controls hidden></audio>
+        <a id="downloadLink" hidden>Download recording</a>
+      </section>
+    </main>
+
+    <script src="recorder.js"></script>
+  </body>
+</html>

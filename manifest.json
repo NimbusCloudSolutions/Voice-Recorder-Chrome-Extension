@@ -1,0 +1,21 @@
+{
+    "name": "Record",
+    "description": "Record your voice and save it.",
+    "version": "1.0",
+    "manifest_version": 3,
+    "permissions": [
+      "activeTab",
+      "tabCapture"
+    ],
+    "background": {
+      "service_worker": "background.js"
+    },
+    "action": {
+      "default_icon": {
+        "16": "icons/blue-mic-16.png",
+        "32": "icons/blue-mic-32.png",
+        "48": "icons/blue-mic-48.png",
+        "128": "icons/blue-mic-128.png"
+      }
+    }
+  }
