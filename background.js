@@ -1,5 +1,5 @@
 const RECORDER_WINDOW_WIDTH = 460;
-const RECORDER_WINDOW_HEIGHT = 420;
+const RECORDER_WINDOW_HEIGHT = 500;
 const RECORDER_WINDOW_MARGIN = 24;
 const RECORDER_WINDOW_TOP_OFFSET = 80;
 
@@ -20,13 +20,61 @@ const getRecorderWindowBounds = async (sourceTab) => {
   };
 };
 
+const getSalesforceRecordId = (tabUrl) => {
+  if (!tabUrl) {
+    return null;
+  }
+
+  try {
+    const parsedUrl = new URL(tabUrl);
+    const lightningMatch = parsedUrl.pathname.match(
+      /\/lightning\/r\/[^/]+\/([a-zA-Z0-9]{15,18})(?:\/|$)/
+    );
+
+    if (lightningMatch?.[1]) {
+      return lightningMatch[1];
+    }
+
+    const classicMatch = parsedUrl.pathname.match(/\/([a-zA-Z0-9]{15,18})(?:\/|$)/);
+
+    if (classicMatch?.[1] && /force\.com|salesforce\.com/i.test(parsedUrl.hostname)) {
+      return classicMatch[1];
+    }
+  } catch (error) {
+    return null;
+  }
+
+  return null;
+};
+
+const getLoanDisplayName = (tabTitle) => {
+  if (!tabTitle) {
+    return null;
+  }
+
+  return tabTitle
+    .replace(/\s*\|\s*Loan\s*\|\s*Salesforce\s*$/i, "")
+    .replace(/\s*-\s*$/, "")
+    .trim() || null;
+};
+
 const getRecorderUrl = (sourceTab) => {
   const recorderUrl = new URL(chrome.runtime.getURL("recorder.html"));
+  const loanId = getSalesforceRecordId(sourceTab.url);
+  const loanName = getLoanDisplayName(sourceTab.title);
 
   recorderUrl.searchParams.set("sourceTabId", String(sourceTab.id));
 
   if (sourceTab.title) {
     recorderUrl.searchParams.set("tabTitle", sourceTab.title);
+  }
+
+  if (loanId) {
+    recorderUrl.searchParams.set("loanId", loanId);
+  }
+
+  if (loanName) {
+    recorderUrl.searchParams.set("loanName", loanName);
   }
 
   return recorderUrl.toString();

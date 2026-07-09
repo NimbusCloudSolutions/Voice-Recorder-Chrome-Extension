@@ -220,6 +220,79 @@ button:disabled {
   border-radius: 2px;
 }
 
+.recorder__loan-link {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid #dbe3ef;
+  border-radius: 12px;
+  background: #f8fafc;
+}
+
+.recorder__loan-link.is-linked {
+  border-color: #bfdbfe;
+  background: #eff6ff;
+}
+
+.recorder__loan-link.is-missing {
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+
+.recorder__loan-link-text {
+  color: #334155;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.recorder__loan-link.is-missing .recorder__loan-link-text {
+  color: #b91c1c;
+}
+
+.recorder__loan-link-action {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  color: #1d4ed8;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  background: transparent;
+  cursor: pointer;
+}
+
+.recorder__loan-link-action:hover {
+  text-decoration: underline;
+}
+
+.recorder__loan {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #334155;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.recorder__loan input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #dbe3ef;
+  border-radius: 10px;
+  color: #0f172a;
+  font: inherit;
+  font-weight: 400;
+  background: #ffffff;
+}
+
+.recorder__loan input:focus {
+  outline: 2px solid #93c5fd;
+  outline-offset: 1px;
+  border-color: #60a5fa;
+}
+
 .recorder__result {
   display: flex;
   flex-direction: column;

@@ -29,6 +29,24 @@
         <time id="timerText" datetime="PT0S">00:00</time>
       </section>
 
+      <section id="loanLinkPanel" class="recorder__loan-link" aria-live="polite">
+        <p id="loanLinkText" class="recorder__loan-link-text">Checking Loan link...</p>
+        <button id="showLoanIdButton" class="recorder__loan-link-action" type="button" hidden>
+          Paste Loan Id
+        </button>
+        <label id="loanIdFallback" class="recorder__loan" for="loanIdInput" hidden>
+          Loan Id
+          <input
+            id="loanIdInput"
+            type="text"
+            name="loanId"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Paste Salesforce Loan Id"
+          >
+        </label>
+      </section>
+
       <div class="recorder__controls">
         <button id="startButton" class="recorder__button recorder__button--start" type="button">
           <span class="recorder__button-icon recorder__button-icon--play" aria-hidden="true"></span>

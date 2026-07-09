@@ -5,11 +5,18 @@ const audioPreview = document.getElementById("audioPreview");
 const downloadLink = document.getElementById("downloadLink");
 const transcriptPanel = document.getElementById("transcriptPanel");
 const transcriptText = document.getElementById("transcriptText");
+const loanLinkPanel = document.getElementById("loanLinkPanel");
+const loanLinkText = document.getElementById("loanLinkText");
+const showLoanIdButton = document.getElementById("showLoanIdButton");
+const loanIdFallback = document.getElementById("loanIdFallback");
+const loanIdInput = document.getElementById("loanIdInput");
 const recorder = document.querySelector(".recorder");
 const timerText = document.getElementById("timerText");
 const urlParams = new URLSearchParams(window.location.search);
 const sourceTabId = Number(urlParams.get("sourceTabId"));
 const tabTitle = urlParams.get("tabTitle");
+const detectedLoanId = urlParams.get("loanId");
+const detectedLoanName = urlParams.get("loanName");
 const TRANSCRIPTION_ENDPOINT = "http://localhost:3000/transcribe";
 
 let mediaRecorder;
@@ -24,6 +31,8 @@ let recordedChunks = [];
 let currentRecordingUrl;
 let recordingStartedAt;
 let recordingTimer;
+let linkedLoanId = detectedLoanId || "";
+let isRecordingActive = false;
 
 const setStatus = (message) => {
   statusText.textContent = message;
@@ -205,31 +214,145 @@ const showTranscript = (transcript) => {
   transcriptPanel.hidden = false;
 };
 
+const getLoanDisplayName = () => {
+  if (detectedLoanName) {
+    return detectedLoanName;
+  }
+
+  if (!tabTitle) {
+    return null;
+  }
+
+  return (
+    tabTitle
+      .replace(/\s*\|\s*Loan\s*\|\s*Salesforce\s*$/i, "")
+      .replace(/\s*-\s*$/, "")
+      .trim() || null
+  );
+};
+
+const getLoanId = () => {
+  return (loanIdInput.value.trim() || linkedLoanId || "").trim();
+};
+
+const syncLoanLinkUi = () => {
+  const loanId = getLoanId();
+  const loanName = getLoanDisplayName();
+  const isLinked = Boolean(loanId);
+
+  loanLinkPanel.classList.toggle("is-linked", isLinked);
+  loanLinkPanel.classList.toggle("is-missing", !isLinked);
+
+  if (isLinked) {
+    loanLinkText.textContent = loanName
+      ? `Linked to: ${loanName}`
+      : "Linked to Salesforce Loan";
+    showLoanIdButton.hidden = true;
+    loanIdFallback.hidden = true;
+  } else {
+    loanLinkText.textContent =
+      "No Loan linked. Open a Loan in Salesforce, then reopen the recorder.";
+    showLoanIdButton.hidden = false;
+  }
+
+  if (!isRecordingActive) {
+    startButton.disabled = !isLinked;
+  }
+
+  if (!isLinked && !isRecordingActive) {
+    setStatus("Open a Loan in Salesforce, then reopen the recorder.");
+  } else if (isLinked && !isRecordingActive && statusText.textContent.includes("No Loan linked")) {
+    setStatus("Ready to record tab and microphone audio.");
+  } else if (
+    isLinked &&
+    !isRecordingActive &&
+    statusText.textContent.includes("Open a Loan in Salesforce")
+  ) {
+    setStatus("Ready to record tab and microphone audio.");
+  }
+};
+
 const sendRecordingForTranscription = async (recordingBlob) => {
   setStatus("Sending recording for transcription...");
 
   const formData = new FormData();
+  const loanId = getLoanId();
+
+  if (!loanId) {
+    throw new Error("No Loan linked. Open a Loan in Salesforce, then reopen the recorder.");
+  }
+
   formData.append("audio", recordingBlob, "tab-and-mic-recording.webm");
+  formData.append("loanId", loanId);
 
   if (tabTitle) {
     formData.append("sourceTitle", tabTitle);
   }
 
-  const response = await fetch(TRANSCRIPTION_ENDPOINT, {
-    method: "POST",
-    body: formData
-  });
+  let response;
 
-  if (!response.ok) {
-    throw new Error(`Transcription request failed with ${response.status}`);
+  try {
+    response = await fetch(TRANSCRIPTION_ENDPOINT, {
+      method: "POST",
+      body: formData
+    });
+  } catch (error) {
+    throw new Error("Could not reach the backend. Is it running on localhost:3000?");
   }
 
-  const data = await response.json();
+  let data = null;
+
+  try {
+    data = await response.json();
+  } catch (error) {
+    data = null;
+  }
+
+  if (!response.ok) {
+    throw new Error(data?.error || `Transcription request failed with ${response.status}`);
+  }
+
   const transcript = getTranscriptFromResponse(data);
 
   showTranscript(transcript);
-  setStatus("Transcript ready.");
+
+  if (data?.salesforce?.loanUpdate?.updated) {
+    const updatedFields = Object.keys(data.salesforce.loanUpdate.fields || {});
+    setStatus(
+      `Transcript ready. Updated Loan fields (${updatedFields.length}) and saved Task.`
+    );
+  } else if (data?.extractionError) {
+    setStatus(`Transcript ready. Extraction issue: ${data.extractionError}`);
+  } else if (data?.salesforce?.success && data?.salesforce?.loanUpdate?.message) {
+    setStatus(
+      `Transcript ready. Saved Task. ${data.salesforce.loanUpdate.message}`
+    );
+  } else if (data?.salesforce?.success) {
+    setStatus(`Transcript ready. Saved Task ${data.salesforce.task?.id || ""} to Loan.`);
+  } else if (data?.salesforce?.error) {
+    setStatus(`Transcript ready. Salesforce save failed: ${data.salesforce.error}`);
+  } else {
+    setStatus("Transcript ready.");
+  }
 };
+
+if (detectedLoanId) {
+  linkedLoanId = detectedLoanId;
+  loanIdInput.value = detectedLoanId;
+}
+
+syncLoanLinkUi();
+
+showLoanIdButton.addEventListener("click", () => {
+  loanIdFallback.hidden = false;
+  showLoanIdButton.hidden = true;
+  loanIdInput.focus();
+});
+
+loanIdInput.addEventListener("input", () => {
+  linkedLoanId = loanIdInput.value.trim();
+  syncLoanLinkUi();
+});
 
 const startRecording = async () => {
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
@@ -242,8 +365,15 @@ const startRecording = async () => {
     return;
   }
 
+  if (!getLoanId()) {
+    syncLoanLinkUi();
+    setStatus("Open a Loan in Salesforce, then reopen the recorder.");
+    return;
+  }
+
   resetRecordingResult();
   recordedChunks = [];
+  isRecordingActive = true;
   startButton.disabled = true;
   stopButton.disabled = true;
   setStatus("Requesting tab and microphone audio...");
@@ -278,11 +408,12 @@ const startRecording = async () => {
       setRecordingState(false);
       stopCapturedAudio();
       const recordingBlob = createRecordingPreview();
-      startButton.disabled = false;
+      isRecordingActive = false;
+      syncLoanLinkUi();
       stopButton.disabled = true;
       setStatus("Recording ready.");
       sendRecordingForTranscription(recordingBlob).catch((error) => {
-        setStatus("Could not send recording for transcription. Is the backend running?");
+        setStatus(error.message || "Could not send recording for transcription.");
         console.error("Unable to transcribe recording:", error);
       });
     });
@@ -291,12 +422,17 @@ const startRecording = async () => {
     setRecordingState(true);
     startTimer();
     stopButton.disabled = false;
-    setStatus(tabTitle ? `Recording tab + mic: ${tabTitle}` : "Recording tab and microphone...");
+    setStatus(
+      getLoanDisplayName()
+        ? `Recording for ${getLoanDisplayName()}...`
+        : "Recording tab and microphone..."
+    );
   } catch (error) {
     stopCapturedAudio();
     setRecordingState(false);
     resetTimer();
-    startButton.disabled = false;
+    isRecordingActive = false;
+    syncLoanLinkUi();
     stopButton.disabled = true;
     setStatus("Could not capture tab and microphone audio. Check the tab and mic permissions.");
     console.error("Unable to start mixed audio recording:", error);
