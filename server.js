@@ -17,12 +17,63 @@ const DEEPGRAM_LISTEN_URL = "https://api.deepgram.com/v1/listen";
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4.1-mini";
 const SF_API_VERSION = process.env.SF_API_VERSION || "v62.0";
 const SF_LOAN_OBJECT = process.env.SF_LOAN_OBJECT || "Opportunity";
-const LOAN_FIELD_MAP = {
-  loan_purpose: "imbus__Loan_Purpose__c",
-  estimated_value: "Estimated_Value__c",
-  base_loan_amount: "imbus__Base_Loan_Amount__c",
-  note_rate: "imbus__Interest_Rate__c"
-};
+const SF_MAPPING_METADATA_OBJECT =
+  process.env.SF_MAPPING_METADATA_OBJECT || "Voice_Field_Mapping__mdt";
+const SF_FIELD_UPDATE_ENDPOINT =
+  process.env.SF_FIELD_UPDATE_ENDPOINT ||
+  "/services/apexrest/voice-recording/field-updates";
+const FIELD_MAPPING_CACHE_MS = 5 * 60 * 1000;
+const DEFAULT_FIELD_MAPPINGS = [
+  {
+    sourceKey: "loan_purpose",
+    promptLabel: "Loan Purpose",
+    extractionInstructions: "Extract whether the loan is Purchase or Refinance.",
+    targetObject: SF_LOAN_OBJECT,
+    targetField: "imbus__Loan_Purpose__c",
+    dataType: "Picklist",
+    allowedValues: ["Purchase", "Refinance"],
+    overwriteMode: "Always",
+    confidenceThreshold: "low",
+    sortOrder: 10
+  },
+  {
+    sourceKey: "estimated_value",
+    promptLabel: "Estimated Value",
+    extractionInstructions: "Extract the estimated property value as a number.",
+    targetObject: SF_LOAN_OBJECT,
+    targetField: "Estimated_Value__c",
+    dataType: "Currency",
+    allowedValues: [],
+    overwriteMode: "Always",
+    confidenceThreshold: "low",
+    sortOrder: 20
+  },
+  {
+    sourceKey: "base_loan_amount",
+    promptLabel: "Base Loan Amount",
+    extractionInstructions: "Extract the base loan amount as a number.",
+    targetObject: SF_LOAN_OBJECT,
+    targetField: "imbus__Base_Loan_Amount__c",
+    dataType: "Currency",
+    allowedValues: [],
+    overwriteMode: "Always",
+    confidenceThreshold: "low",
+    sortOrder: 30
+  },
+  {
+    sourceKey: "note_rate",
+    promptLabel: "Note Rate",
+    extractionInstructions:
+      "Extract the mortgage interest rate as a percentage number. If the speaker says six and a half percent, return 6.5.",
+    targetObject: SF_LOAN_OBJECT,
+    targetField: "imbus__Interest_Rate__c",
+    dataType: "Percent",
+    allowedValues: [],
+    overwriteMode: "Always",
+    confidenceThreshold: "low",
+    sortOrder: 40
+  }
+];
 
 const app = express();
 const openai = OPENAI_API_KEY
@@ -38,6 +89,7 @@ const upload = multer({
 });
 
 let salesforceTokenCache = null;
+let fieldMappingCache = null;
 
 app.use(
   cors({
@@ -64,7 +116,29 @@ const isSalesforceConfigured = () => {
   return Boolean(SF_CLIENT_ID && SF_CLIENT_SECRET && SF_LOGIN_URL);
 };
 
-const buildExtractionPrompt = ({ transcript, sourceTitle }) => {
+const buildMentionedFieldsShape = (fieldMappings) => {
+  return fieldMappings.reduce((shape, mapping) => {
+    const dataType = mapping.allowedValues.length
+      ? `${mapping.allowedValues.join("|")}|null`
+      : `${mapping.dataType.toLowerCase()}|null`;
+
+    shape[mapping.sourceKey] = dataType;
+
+    return shape;
+  }, {});
+};
+
+const buildMappingPromptLines = (fieldMappings) => {
+  return fieldMappings.map((mapping) => {
+    const allowedValues = mapping.allowedValues.length
+      ? ` Allowed values: ${mapping.allowedValues.join(", ")}.`
+      : "";
+
+    return `- ${mapping.sourceKey} (${mapping.promptLabel}): ${mapping.extractionInstructions} Return type: ${mapping.dataType}.${allowedValues}`;
+  });
+};
+
+const buildExtractionPrompt = ({ transcript, sourceTitle, fieldMappings }) => {
   return [
     "Extract Salesforce-relevant information from the transcript.",
     "Return only JSON matching this shape:",
@@ -75,15 +149,7 @@ const buildExtractionPrompt = ({ transcript, sourceTitle }) => {
         intent: "string|null",
         summary: "string",
         action_items: ["string"],
-        mentioned_fields: {
-          phone: "string|null",
-          email: "string|null",
-          address: "string|null",
-          loan_purpose: "Purchase|Refinance|null",
-          estimated_value: "number|null",
-          base_loan_amount: "number|null",
-          note_rate: "number|null"
-        },
+        mentioned_fields: buildMentionedFieldsShape(fieldMappings),
         confidence: "low|medium|high",
         needs_human_review: true
       },
@@ -92,10 +158,10 @@ const buildExtractionPrompt = ({ transcript, sourceTitle }) => {
     ),
     "Use null when the transcript does not contain a value.",
     "Do not invent borrower, agent, loan, or contact details.",
-    "loan_purpose must be exactly Purchase or Refinance when present.",
-    "estimated_value, base_loan_amount, and note_rate must be numbers only (no currency symbols or % signs).",
-    "note_rate should be the interest rate percentage, e.g. 6.5 for 6.5%.",
+    "For numeric values, return numbers only with no currency symbols, commas, or percent signs.",
     "Set needs_human_review to true when any important field is uncertain.",
+    "Fields to extract:",
+    ...buildMappingPromptLines(fieldMappings),
     sourceTitle ? `Source title: ${sourceTitle}` : "",
     "Transcript:",
     transcript
@@ -104,7 +170,7 @@ const buildExtractionPrompt = ({ transcript, sourceTitle }) => {
     .join("\n\n");
 };
 
-const extractSalesforceData = async ({ transcript, sourceTitle }) => {
+const extractSalesforceData = async ({ transcript, sourceTitle, fieldMappings }) => {
   if (!openai || !transcript) {
     return {
       data: null,
@@ -128,7 +194,8 @@ const extractSalesforceData = async ({ transcript, sourceTitle }) => {
           role: "user",
           content: buildExtractionPrompt({
             transcript,
-            sourceTitle
+            sourceTitle,
+            fieldMappings
           })
         }
       ]
@@ -258,10 +325,11 @@ const extractLoanFieldsFromTranscript = (transcript) => {
   };
 };
 
-const resolveExtractedData = async ({ transcript, sourceTitle }) => {
+const resolveExtractedData = async ({ transcript, sourceTitle, fieldMappings }) => {
   const extractionResult = await extractSalesforceData({
     transcript,
-    sourceTitle
+    sourceTitle,
+    fieldMappings
   });
 
   if (extractionResult.data) {
@@ -330,11 +398,195 @@ const getSalesforceAccessToken = async () => {
   return salesforceTokenCache;
 };
 
+const parseAllowedValues = (value) => {
+  if (!value) {
+    return [];
+  }
+
+  if (Array.isArray(value)) {
+    return value.filter(Boolean);
+  }
+
+  try {
+    const parsed = JSON.parse(value);
+
+    if (Array.isArray(parsed)) {
+      return parsed.filter(Boolean);
+    }
+  } catch (error) {
+    // Fall back to comma/newline parsing below.
+  }
+
+  return String(value)
+    .split(/[\n,]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+};
+
+const normalizeFieldMapping = (record) => {
+  return {
+    sourceKey: record.Source_Key__c,
+    promptLabel: record.Prompt_Label__c || record.Source_Key__c,
+    extractionInstructions:
+      record.Extraction_Instructions__c ||
+      `Extract ${record.Prompt_Label__c || record.Source_Key__c}.`,
+    targetObject: record.Target_Object__c || SF_LOAN_OBJECT,
+    targetField: record.Target_Field__c,
+    dataType: record.Data_Type__c || "Text",
+    allowedValues: parseAllowedValues(record.Allowed_Values__c),
+    overwriteMode: record.Overwrite_Mode__c || "Always",
+    confidenceThreshold: record.Confidence_Threshold__c || "low",
+    sortOrder: record.Sort_Order__c || 0
+  };
+};
+
+const getFallbackFieldMappings = (error) => {
+  return {
+    mappings: DEFAULT_FIELD_MAPPINGS,
+    source: "fallback",
+    error: error?.message || null,
+    metadataObject: SF_MAPPING_METADATA_OBJECT
+  };
+};
+
+const getFieldMappings = async () => {
+  const now = Date.now();
+
+  if (fieldMappingCache && fieldMappingCache.expiresAt > now) {
+    return fieldMappingCache.value;
+  }
+
+  if (!isSalesforceConfigured()) {
+    const fallback = getFallbackFieldMappings(
+      new Error("Salesforce is not configured for metadata mappings.")
+    );
+    fieldMappingCache = {
+      value: fallback,
+      expiresAt: now + FIELD_MAPPING_CACHE_MS
+    };
+    return fallback;
+  }
+
+  try {
+    const { accessToken, instanceUrl } = await getSalesforceAccessToken();
+    const query = [
+      "SELECT Source_Key__c, Prompt_Label__c, Extraction_Instructions__c,",
+      "Target_Object__c, Target_Field__c, Data_Type__c, Allowed_Values__c,",
+      "Overwrite_Mode__c, Confidence_Threshold__c, Sort_Order__c",
+      `FROM ${SF_MAPPING_METADATA_OBJECT}`,
+      "WHERE Active__c = true",
+      "ORDER BY Sort_Order__c ASC"
+    ].join(" ");
+    const queryUrl = new URL(
+      `/services/data/${SF_API_VERSION}/query`,
+      instanceUrl
+    );
+
+    queryUrl.searchParams.set("q", query);
+
+    const mappingResponse = await fetch(queryUrl, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`
+      }
+    });
+    const mappingData = await mappingResponse.json();
+
+    if (!mappingResponse.ok) {
+      const error = new Error("Salesforce Custom Metadata mapping query failed.");
+      error.details = mappingData;
+      throw error;
+    }
+
+    const mappings = (mappingData.records || [])
+      .map(normalizeFieldMapping)
+      .filter((mapping) => mapping.sourceKey && mapping.targetField);
+    const result = mappings.length
+      ? {
+          mappings,
+          source: "custom_metadata",
+          error: null,
+          metadataObject: SF_MAPPING_METADATA_OBJECT
+        }
+      : getFallbackFieldMappings(
+          new Error("No active Custom Metadata mappings were found.")
+        );
+
+    fieldMappingCache = {
+      value: result,
+      expiresAt: now + FIELD_MAPPING_CACHE_MS
+    };
+
+    return result;
+  } catch (error) {
+    console.warn(
+      "Using fallback field mappings because Custom Metadata mappings could not be loaded:",
+      error
+    );
+
+    const fallback = getFallbackFieldMappings(error);
+    fieldMappingCache = {
+      value: fallback,
+      expiresAt: now + FIELD_MAPPING_CACHE_MS
+    };
+
+    return fallback;
+  }
+};
+
+const getExtractedFieldValue = (fieldValue) => {
+  if (
+    fieldValue &&
+    typeof fieldValue === "object" &&
+    Object.prototype.hasOwnProperty.call(fieldValue, "value")
+  ) {
+    return fieldValue.value;
+  }
+
+  return fieldValue;
+};
+
+const getExtractedFieldConfidence = (fieldValue, fallbackConfidence) => {
+  if (
+    fieldValue &&
+    typeof fieldValue === "object" &&
+    typeof fieldValue.confidence === "string"
+  ) {
+    return fieldValue.confidence;
+  }
+
+  return fallbackConfidence || "medium";
+};
+
+const formatExtractedValue = (value) => {
+  const extractedValue = getExtractedFieldValue(value);
+
+  if (extractedValue == null || extractedValue === "") {
+    return null;
+  }
+
+  if (typeof extractedValue === "object") {
+    return JSON.stringify(extractedValue);
+  }
+
+  return String(extractedValue);
+};
+
+const buildExtractedFieldLines = (mentionedFields) => {
+  return Object.entries(mentionedFields)
+    .map(([key, value]) => {
+      const formattedValue = formatExtractedValue(value);
+
+      return formattedValue ? `${key}: ${formattedValue}` : null;
+    })
+    .filter(Boolean);
+};
+
 const buildTaskDescription = ({ transcript, extracted, sourceTitle }) => {
   const actionItems = Array.isArray(extracted?.action_items)
     ? extracted.action_items.filter(Boolean)
     : [];
   const mentionedFields = extracted?.mentioned_fields || {};
+  const extractedFieldLines = buildExtractedFieldLines(mentionedFields);
 
   return [
     sourceTitle ? `Source: ${sourceTitle}` : null,
@@ -343,20 +595,8 @@ const buildTaskDescription = ({ transcript, extracted, sourceTitle }) => {
     extracted?.borrower_name ? `Borrower: ${extracted.borrower_name}` : null,
     extracted?.agent_name ? `Agent: ${extracted.agent_name}` : null,
     actionItems.length ? `Action items:\n- ${actionItems.join("\n- ")}` : null,
-    mentionedFields.phone ? `Phone: ${mentionedFields.phone}` : null,
-    mentionedFields.email ? `Email: ${mentionedFields.email}` : null,
-    mentionedFields.address ? `Address: ${mentionedFields.address}` : null,
-    mentionedFields.loan_purpose
-      ? `Loan purpose: ${mentionedFields.loan_purpose}`
-      : null,
-    mentionedFields.estimated_value != null
-      ? `Estimated value: ${mentionedFields.estimated_value}`
-      : null,
-    mentionedFields.base_loan_amount != null
-      ? `Base loan amount: ${mentionedFields.base_loan_amount}`
-      : null,
-    mentionedFields.note_rate != null
-      ? `Note rate: ${mentionedFields.note_rate}`
+    extractedFieldLines.length
+      ? `Extracted fields:\n- ${extractedFieldLines.join("\n- ")}`
       : null,
     extracted?.confidence ? `Confidence: ${extracted.confidence}` : null,
     typeof extracted?.needs_human_review === "boolean"
@@ -415,36 +655,100 @@ const createLoanTask = async ({ loanId, transcript, extracted, sourceTitle }) =>
   };
 };
 
-const buildLoanUpdatePayload = (extracted) => {
-  const mentionedFields = extracted?.mentioned_fields || {};
-  const payload = {};
-
-  const loanPurpose = normalizeLoanPurpose(mentionedFields.loan_purpose);
-  const estimatedValue = parseNumericValue(mentionedFields.estimated_value);
-  const baseLoanAmount = parseNumericValue(mentionedFields.base_loan_amount);
-  const noteRate = parseNumericValue(mentionedFields.note_rate);
-
-  if (loanPurpose) {
-    payload[LOAN_FIELD_MAP.loan_purpose] = loanPurpose;
+const normalizePicklistValue = (value, mapping) => {
+  if (value == null || value === "") {
+    return null;
   }
 
-  if (estimatedValue != null) {
-    payload[LOAN_FIELD_MAP.estimated_value] = estimatedValue;
+  const textValue = String(value).trim();
+
+  if (!mapping.allowedValues.length) {
+    return mapping.sourceKey === "loan_purpose"
+      ? normalizeLoanPurpose(textValue)
+      : textValue;
   }
 
-  if (baseLoanAmount != null) {
-    payload[LOAN_FIELD_MAP.base_loan_amount] = baseLoanAmount;
-  }
-
-  if (noteRate != null) {
-    payload[LOAN_FIELD_MAP.note_rate] = noteRate;
-  }
-
-  return payload;
+  return (
+    mapping.allowedValues.find(
+      (allowedValue) => allowedValue.toLowerCase() === textValue.toLowerCase()
+    ) || null
+  );
 };
 
-const updateLoanFields = async ({ loanId, extracted }) => {
-  const fields = buildLoanUpdatePayload(extracted);
+const convertFieldValue = (value, mapping) => {
+  const extractedValue = getExtractedFieldValue(value);
+
+  if (extractedValue == null || extractedValue === "") {
+    return null;
+  }
+
+  const dataType = mapping.dataType.toLowerCase();
+
+  if (["number", "currency", "percent", "double", "integer"].includes(dataType)) {
+    return parseNumericValue(extractedValue);
+  }
+
+  if (dataType === "boolean") {
+    if (typeof extractedValue === "boolean") {
+      return extractedValue;
+    }
+
+    if (typeof extractedValue === "string") {
+      if (/^(true|yes|y)$/i.test(extractedValue.trim())) {
+        return true;
+      }
+
+      if (/^(false|no|n)$/i.test(extractedValue.trim())) {
+        return false;
+      }
+    }
+
+    return null;
+  }
+
+  if (dataType === "date") {
+    const date = new Date(extractedValue);
+
+    if (Number.isNaN(date.getTime())) {
+      return null;
+    }
+
+    return date.toISOString().slice(0, 10);
+  }
+
+  if (dataType === "picklist") {
+    return normalizePicklistValue(extractedValue, mapping);
+  }
+
+  return String(extractedValue).trim();
+};
+
+const isLoanObjectMapping = (mapping) => {
+  return mapping.targetObject.toLowerCase() === SF_LOAN_OBJECT.toLowerCase();
+};
+
+const buildApexFieldPayload = (extracted, fieldMappings) => {
+  const mentionedFields = extracted?.mentioned_fields || {};
+  const defaultConfidence = extracted?.confidence || "medium";
+  const fields = {};
+
+  fieldMappings.filter(isLoanObjectMapping).forEach((mapping) => {
+    const fieldValue = mentionedFields[mapping.sourceKey];
+    const extractedValue = getExtractedFieldValue(fieldValue);
+
+    if (extractedValue != null && extractedValue !== "") {
+      fields[mapping.sourceKey] = {
+        value: extractedValue,
+        confidence: getExtractedFieldConfidence(fieldValue, defaultConfidence)
+      };
+    }
+  });
+
+  return fields;
+};
+
+const updateLoanFields = async ({ loanId, transcript, extracted, fieldMappings }) => {
+  const fields = buildApexFieldPayload(extracted, fieldMappings);
 
   if (!Object.keys(fields).length) {
     return {
@@ -452,42 +756,62 @@ const updateLoanFields = async ({ loanId, extracted }) => {
       loanId,
       updated: false,
       fields: {},
-      message: "No loan fields were extracted from the transcript."
+      message: "No mapped loan fields were extracted from the transcript."
     };
   }
 
   const { accessToken, instanceUrl } = await getSalesforceAccessToken();
   const updateResponse = await fetch(
-    `${instanceUrl}/services/data/${SF_API_VERSION}/sobjects/${SF_LOAN_OBJECT}/${loanId}`,
+    new URL(SF_FIELD_UPDATE_ENDPOINT, instanceUrl),
     {
-      method: "PATCH",
+      method: "POST",
       headers: {
         Authorization: `Bearer ${accessToken}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(fields)
+      body: JSON.stringify({
+        recordId: loanId,
+        source: "voice_recorder",
+        transcript,
+        fields
+      })
     }
   );
 
+  let updateData = null;
+
+  try {
+    updateData = await updateResponse.json();
+  } catch (error) {
+    updateData = null;
+  }
+
   if (!updateResponse.ok) {
-    let details = null;
-
-    try {
-      details = await updateResponse.json();
-    } catch (error) {
-      details = null;
-    }
-
-    const error = new Error("Salesforce Loan update failed.");
-    error.details = details;
+    const error = new Error("Salesforce field update endpoint failed.");
+    error.details = updateData;
     throw error;
   }
 
+  const updatedFields = Array.isArray(updateData?.updatedFields)
+    ? updateData.updatedFields
+    : [];
+  const successfulFields = updatedFields.reduce((result, fieldResult) => {
+    if (fieldResult?.success && !fieldResult?.skipped && fieldResult?.targetField) {
+      result[fieldResult.targetField] = fieldResult.attemptedValue;
+    }
+
+    return result;
+  }, {});
+
   return {
-    success: true,
+    success: Boolean(updateData?.success),
     loanId,
-    updated: true,
-    fields
+    updated: Object.keys(successfulFields).length > 0,
+    fields: successfulFields,
+    apex: updateData,
+    message: Object.keys(successfulFields).length
+      ? "Updated by Apex mapping endpoint."
+      : "Apex mapping endpoint did not update any fields."
   };
 };
 
@@ -495,7 +819,8 @@ const syncLoanFromRecording = async ({
   loanId,
   transcript,
   extracted,
-  sourceTitle
+  sourceTitle,
+  fieldMappings
 }) => {
   const result = {
     success: true,
@@ -525,7 +850,9 @@ const syncLoanFromRecording = async ({
   try {
     result.loanUpdate = await updateLoanFields({
       loanId,
-      extracted
+      transcript,
+      extracted,
+      fieldMappings
     });
   } catch (error) {
     console.error("Unable to update Salesforce Loan fields:", error);
@@ -597,9 +924,11 @@ app.post("/transcribe", upload.single("audio"), async (request, response) => {
     const transcript = getTranscriptFromDeepgram(deepgramData);
     const sourceTitle = request.body.sourceTitle || null;
     const loanId = request.body.loanId || null;
+    const fieldMappingResult = await getFieldMappings();
     const extractionResult = await resolveExtractedData({
       transcript,
-      sourceTitle
+      sourceTitle,
+      fieldMappings: fieldMappingResult.mappings
     });
     const extracted = extractionResult.data;
 
@@ -610,7 +939,8 @@ app.post("/transcribe", upload.single("audio"), async (request, response) => {
         loanId,
         transcript,
         extracted,
-        sourceTitle
+        sourceTitle,
+        fieldMappings: fieldMappingResult.mappings
       });
     } else if (loanId && !isSalesforceConfigured()) {
       salesforce = {
@@ -626,6 +956,12 @@ app.post("/transcribe", upload.single("audio"), async (request, response) => {
       loanId,
       extracted,
       extractionError: extractionResult.error,
+      fieldMappings: {
+        source: fieldMappingResult.source,
+        count: fieldMappingResult.mappings.length,
+        metadataObject: fieldMappingResult.metadataObject,
+        error: fieldMappingResult.error
+      },
       salesforce,
       deepgram: deepgramData
     });
