@@ -4,8 +4,10 @@ require("dotenv").config({
 
 const cors = require("cors");
 const express = require("express");
+const http = require("http");
 const multer = require("multer");
 const OpenAI = require("openai");
+const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = process.env.PORT || 3000;
 const DEEPGRAM_API_KEY = process.env.DEEPGRAM_API_KEY;
@@ -22,6 +24,10 @@ const SF_MAPPING_METADATA_OBJECT =
 const SF_FIELD_UPDATE_ENDPOINT =
   process.env.SF_FIELD_UPDATE_ENDPOINT ||
   "/services/apexrest/voice-recording/field-updates";
+const LIVE_TRANSCRIPTION_PATH = process.env.LIVE_TRANSCRIPTION_PATH || "/live-transcribe";
+const LIVE_UPDATE_DEBOUNCE_MS = Number(process.env.LIVE_UPDATE_DEBOUNCE_MS || 1000);
+const LIVE_TRANSCRIPT_MAX_CHARS = Number(process.env.LIVE_TRANSCRIPT_MAX_CHARS || 12000);
+const LIVE_DEEPGRAM_ENDPOINTING_MS = Number(process.env.LIVE_DEEPGRAM_ENDPOINTING_MS || 500);
 const FIELD_MAPPING_CACHE_MS = 5 * 60 * 1000;
 const DEFAULT_FIELD_MAPPINGS = [
   {
@@ -76,6 +82,8 @@ const DEFAULT_FIELD_MAPPINGS = [
 ];
 
 const app = express();
+const server = http.createServer(app);
+const liveTranscriptionServer = new WebSocketServer({ noServer: true });
 const openai = OPENAI_API_KEY
   ? new OpenAI({
       apiKey: OPENAI_API_KEY
@@ -112,8 +120,28 @@ const buildDeepgramUrl = () => {
   return url;
 };
 
+const buildDeepgramLiveUrl = () => {
+  const url = new URL(DEEPGRAM_LISTEN_URL.replace("https://", "wss://"));
+
+  url.searchParams.set("model", "nova-3");
+  url.searchParams.set("smart_format", "true");
+  url.searchParams.set("punctuate", "true");
+  url.searchParams.set("interim_results", "true");
+  url.searchParams.set("endpointing", String(LIVE_DEEPGRAM_ENDPOINTING_MS));
+
+  return url;
+};
+
 const isSalesforceConfigured = () => {
   return Boolean(SF_CLIENT_ID && SF_CLIENT_SECRET && SF_LOGIN_URL);
+};
+
+const sendSocketJson = (socket, payload) => {
+  if (socket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+
+  socket.send(JSON.stringify(payload));
 };
 
 const buildMentionedFieldsShape = (fieldMappings) => {
@@ -122,7 +150,10 @@ const buildMentionedFieldsShape = (fieldMappings) => {
       ? `${mapping.allowedValues.join("|")}|null`
       : `${mapping.dataType.toLowerCase()}|null`;
 
-    shape[mapping.sourceKey] = dataType;
+    shape[mapping.sourceKey] = {
+      value: dataType,
+      confidence: "low|medium|high"
+    };
 
     return shape;
   }, {});
@@ -158,6 +189,8 @@ const buildExtractionPrompt = ({ transcript, sourceTitle, fieldMappings }) => {
     ),
     "Use null when the transcript does not contain a value.",
     "Do not invent borrower, agent, loan, or contact details.",
+    "For mentioned_fields, return null or an object with value and confidence for each field.",
+    "Set a field confidence to high when the speaker clearly states that exact field value, such as 'loan purpose equals refinance'.",
     "For numeric values, return numbers only with no currency symbols, commas, or percent signs.",
     "Set needs_human_review to true when any important field is uncertain.",
     "Fields to extract:",
@@ -747,9 +780,12 @@ const buildApexFieldPayload = (extracted, fieldMappings) => {
   return fields;
 };
 
-const updateLoanFields = async ({ loanId, transcript, extracted, fieldMappings }) => {
-  const fields = buildApexFieldPayload(extracted, fieldMappings);
-
+const sendApexFieldUpdate = async ({
+  loanId,
+  transcript,
+  fields,
+  source = "voice_recorder"
+}) => {
   if (!Object.keys(fields).length) {
     return {
       success: true,
@@ -771,7 +807,7 @@ const updateLoanFields = async ({ loanId, transcript, extracted, fieldMappings }
       },
       body: JSON.stringify({
         recordId: loanId,
-        source: "voice_recorder",
+        source,
         transcript,
         fields
       })
@@ -813,6 +849,14 @@ const updateLoanFields = async ({ loanId, transcript, extracted, fieldMappings }
       ? "Updated by Apex mapping endpoint."
       : "Apex mapping endpoint did not update any fields."
   };
+};
+
+const updateLoanFields = async ({ loanId, transcript, extracted, fieldMappings }) => {
+  return sendApexFieldUpdate({
+    loanId,
+    transcript,
+    fields: buildApexFieldPayload(extracted, fieldMappings)
+  });
 };
 
 const syncLoanFromRecording = async ({
@@ -878,6 +922,367 @@ const syncLoanFromRecording = async ({
 
   return result;
 };
+
+const createLiveSession = (clientSocket) => {
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    clientSocket,
+    deepgramSocket: null,
+    queuedAudioChunks: [],
+    fieldMappings: [],
+    fieldMappingSource: null,
+    loanId: null,
+    sourceTitle: null,
+    transcript: "",
+    lastValuesBySourceKey: new Map(),
+    lastUpdateAtBySourceKey: new Map(),
+    processingQueue: Promise.resolve(),
+    started: false,
+    closed: false
+  };
+};
+
+const appendLiveTranscript = (session, segment) => {
+  session.transcript = [session.transcript, segment]
+    .filter(Boolean)
+    .join(" ")
+    .slice(-LIVE_TRANSCRIPT_MAX_CHARS);
+};
+
+const getComparableFieldValue = (field) => {
+  return JSON.stringify(field?.value ?? null);
+};
+
+const filterLiveUpdateFields = (session, fields) => {
+  const now = Date.now();
+
+  return Object.entries(fields).reduce((result, [sourceKey, field]) => {
+    const valueKey = getComparableFieldValue(field);
+    const lastValueKey = session.lastValuesBySourceKey.get(sourceKey);
+    const lastUpdateAt = session.lastUpdateAtBySourceKey.get(sourceKey) || 0;
+
+    if (field.value == null || field.value === "") {
+      return result;
+    }
+
+    if (lastValueKey === valueKey) {
+      return result;
+    }
+
+    if (now - lastUpdateAt < LIVE_UPDATE_DEBOUNCE_MS) {
+      return result;
+    }
+
+    result[sourceKey] = field;
+    session.lastUpdateAtBySourceKey.set(sourceKey, now);
+
+    return result;
+  }, {});
+};
+
+const rememberConfirmedLiveUpdates = (session, fields, salesforce) => {
+  const successfulSourceKeys = Array.isArray(salesforce.apex?.updatedFields)
+    ? salesforce.apex.updatedFields
+        .filter((fieldResult) => fieldResult?.success && !fieldResult?.skipped)
+        .map((fieldResult) => fieldResult.sourceKey)
+        .filter(Boolean)
+    : [];
+
+  successfulSourceKeys.forEach((sourceKey) => {
+    if (fields[sourceKey]) {
+      session.lastValuesBySourceKey.set(sourceKey, getComparableFieldValue(fields[sourceKey]));
+    }
+  });
+};
+
+const buildLiveExtractionTranscript = (session, transcriptSegment) => {
+  return [
+    "Latest finalized speech segment:",
+    transcriptSegment,
+    "",
+    "Use the latest segment first. Prior context is included only to resolve ambiguity:",
+    session.transcript
+  ].join("\n");
+};
+
+const processFinalLiveTranscript = async (session, transcriptSegment) => {
+  appendLiveTranscript(session, transcriptSegment);
+  console.log(
+    `[live:${session.id}] final transcript segment received (${transcriptSegment.length} chars)`
+  );
+
+  if (!session.loanId || !isSalesforceConfigured()) {
+    console.log(`[live:${session.id}] skipped update because Salesforce or Loan link is missing`);
+    sendSocketJson(session.clientSocket, {
+      type: "live-update-skipped",
+      reason: "Salesforce or Loan link is not configured."
+    });
+    return;
+  }
+
+  const extractionResult = await resolveExtractedData({
+    transcript: buildLiveExtractionTranscript(session, transcriptSegment),
+    sourceTitle: session.sourceTitle,
+    fieldMappings: session.fieldMappings
+  });
+  const extracted = extractionResult.data;
+  const candidateFields = buildApexFieldPayload(extracted, session.fieldMappings);
+  const fields = filterLiveUpdateFields(session, candidateFields);
+
+  if (!Object.keys(fields).length) {
+    console.log(`[live:${session.id}] skipped update because no new mapped fields were found`);
+    sendSocketJson(session.clientSocket, {
+      type: "live-update-skipped",
+      reason: extractionResult.error || "No new mapped field values were found."
+    });
+    return;
+  }
+
+  try {
+    const salesforce = await sendApexFieldUpdate({
+      loanId: session.loanId,
+      transcript: session.transcript,
+      fields,
+      source: "voice_recorder_live"
+    });
+    const updatedFields = Object.keys(salesforce.fields || {});
+    const attemptedFields = Object.keys(fields);
+    const skippedFields = Array.isArray(salesforce.apex?.updatedFields)
+      ? salesforce.apex.updatedFields
+          .filter((fieldResult) => fieldResult?.skipped || !fieldResult?.success)
+          .map((fieldResult) => ({
+            sourceKey: fieldResult.sourceKey || null,
+            targetField: fieldResult.targetField || null,
+            message: fieldResult.message || fieldResult.error || null
+          }))
+      : [];
+
+    console.log(
+      `[live:${session.id}] Apex result attempted=${attemptedFields.join(", ") || "(none)"} updated=${updatedFields.join(", ") || "(none)"}`
+    );
+    rememberConfirmedLiveUpdates(session, fields, salesforce);
+
+    sendSocketJson(session.clientSocket, {
+      type: "live-update",
+      attemptedFields,
+      updatedFields,
+      skippedFields,
+      salesforce,
+      extractionError: extractionResult.error
+    });
+  } catch (error) {
+    console.error("Unable to send live Salesforce field update:", error);
+    sendSocketJson(session.clientSocket, {
+      type: "live-error",
+      error: error.message || "Live Salesforce update failed.",
+      details: error.details || null
+    });
+  }
+};
+
+const queueFinalLiveTranscriptProcessing = (session, transcriptSegment) => {
+  session.processingQueue = session.processingQueue
+    .then(() => processFinalLiveTranscript(session, transcriptSegment))
+    .catch((error) => {
+      console.error("Unable to process live transcript segment:", error);
+      sendSocketJson(session.clientSocket, {
+        type: "live-error",
+        error: error.message || "Live transcript processing failed."
+      });
+    });
+};
+
+const handleDeepgramLiveMessage = (session, message) => {
+  let data = null;
+
+  try {
+    data = JSON.parse(message.toString());
+  } catch (error) {
+    return;
+  }
+
+  const transcript =
+    data?.channel?.alternatives?.[0]?.transcript?.trim() ||
+    data?.results?.channels?.[0]?.alternatives?.[0]?.transcript?.trim() ||
+    "";
+
+  if (!transcript) {
+    return;
+  }
+
+  const isFinal = Boolean(data.is_final || data.speech_final);
+
+  sendSocketJson(session.clientSocket, {
+    type: "live-transcript",
+    transcript,
+    isFinal
+  });
+
+  if (isFinal) {
+    console.log(`[live:${session.id}] Deepgram finalized: ${transcript}`);
+    queueFinalLiveTranscriptProcessing(session, transcript);
+  }
+};
+
+const closeDeepgramSocket = (session) => {
+  if (
+    session.deepgramSocket &&
+    [WebSocket.OPEN, WebSocket.CONNECTING].includes(session.deepgramSocket.readyState)
+  ) {
+    session.deepgramSocket.close();
+  }
+
+  session.deepgramSocket = null;
+  session.queuedAudioChunks = [];
+};
+
+const openDeepgramLiveConnection = (session) => {
+  const deepgramSocket = new WebSocket(buildDeepgramLiveUrl(), {
+    headers: {
+      Authorization: `Token ${DEEPGRAM_API_KEY}`
+    }
+  });
+
+  session.deepgramSocket = deepgramSocket;
+
+  deepgramSocket.on("open", () => {
+    console.log(`[live:${session.id}] Deepgram live connection opened`);
+    sendSocketJson(session.clientSocket, {
+      type: "live-ready",
+      fieldMappings: {
+        source: session.fieldMappingSource?.source || "unknown",
+        count: session.fieldMappings.length,
+        metadataObject: session.fieldMappingSource?.metadataObject || null,
+        error: session.fieldMappingSource?.error || null
+      }
+    });
+
+    session.queuedAudioChunks.forEach((chunk) => {
+      if (deepgramSocket.readyState === WebSocket.OPEN) {
+        deepgramSocket.send(chunk);
+      }
+    });
+    session.queuedAudioChunks = [];
+  });
+
+  deepgramSocket.on("message", (message) => {
+    handleDeepgramLiveMessage(session, message);
+  });
+
+  deepgramSocket.on("error", (error) => {
+    console.error("Deepgram live WebSocket error:", error);
+    sendSocketJson(session.clientSocket, {
+      type: "live-error",
+      error: error.message || "Deepgram live transcription failed."
+    });
+  });
+
+  deepgramSocket.on("close", () => {
+    if (!session.closed) {
+      sendSocketJson(session.clientSocket, {
+        type: "live-closed"
+      });
+    }
+  });
+};
+
+const startLiveSession = async (session, payload) => {
+  if (session.started) {
+    return;
+  }
+
+  if (!DEEPGRAM_API_KEY) {
+    sendSocketJson(session.clientSocket, {
+      type: "live-error",
+      error: "Missing DEEPGRAM_API_KEY environment variable."
+    });
+    return;
+  }
+
+  session.loanId = payload.loanId || null;
+  session.sourceTitle = payload.sourceTitle || null;
+  session.fieldMappingSource = await getFieldMappings();
+  session.fieldMappings = session.fieldMappingSource.mappings;
+  session.started = true;
+  console.log(
+    `[live:${session.id}] session started for loan ${session.loanId || "(none)"} with ${session.fieldMappings.length} mappings`
+  );
+
+  openDeepgramLiveConnection(session);
+};
+
+const handleLiveAudioChunk = (session, chunk) => {
+  if (!session.started) {
+    session.queuedAudioChunks.push(chunk);
+    return;
+  }
+
+  if (session.deepgramSocket?.readyState === WebSocket.OPEN) {
+    session.deepgramSocket.send(chunk);
+    return;
+  }
+
+  if (session.deepgramSocket?.readyState === WebSocket.CONNECTING) {
+    session.queuedAudioChunks.push(chunk);
+  }
+};
+
+const handleLiveClientMessage = (session, message, isBinary) => {
+  if (isBinary) {
+    handleLiveAudioChunk(session, message);
+    return;
+  }
+
+  let payload = null;
+
+  try {
+    payload = JSON.parse(message.toString());
+  } catch (error) {
+    sendSocketJson(session.clientSocket, {
+      type: "live-error",
+      error: "Invalid live transcription control message."
+    });
+    return;
+  }
+
+  if (payload.type === "start") {
+    startLiveSession(session, payload).catch((error) => {
+      console.error("Unable to start live transcription session:", error);
+      sendSocketJson(session.clientSocket, {
+        type: "live-error",
+        error: error.message || "Unable to start live transcription session."
+      });
+    });
+    return;
+  }
+
+  if (payload.type === "stop") {
+    closeDeepgramSocket(session);
+  }
+};
+
+const handleLiveConnection = (clientSocket) => {
+  const session = createLiveSession(clientSocket);
+  console.log(`[live:${session.id}] recorder connected`);
+
+  clientSocket.on("message", (message, isBinary) => {
+    handleLiveClientMessage(session, message, isBinary);
+  });
+
+  clientSocket.on("close", () => {
+    console.log(`[live:${session.id}] recorder disconnected`);
+    session.closed = true;
+    closeDeepgramSocket(session);
+  });
+
+  clientSocket.on("error", (error) => {
+    console.error("Live recorder WebSocket error:", error);
+    session.closed = true;
+    closeDeepgramSocket(session);
+  });
+};
+
+liveTranscriptionServer.on("connection", handleLiveConnection);
 
 app.get("/health", (_request, response) => {
   response.json({
@@ -973,6 +1378,20 @@ app.post("/transcribe", upload.single("audio"), async (request, response) => {
   }
 });
 
-app.listen(PORT, () => {
+server.on("upgrade", (request, socket, head) => {
+  const { pathname } = new URL(request.url, `http://${request.headers.host}`);
+
+  if (pathname !== LIVE_TRANSCRIPTION_PATH) {
+    socket.destroy();
+    return;
+  }
+
+  liveTranscriptionServer.handleUpgrade(request, socket, head, (webSocket) => {
+    liveTranscriptionServer.emit("connection", webSocket, request);
+  });
+});
+
+server.listen(PORT, () => {
   console.log(`Transcription server listening on http://localhost:${PORT}`);
+  console.log(`Live transcription WebSocket listening on ws://localhost:${PORT}${LIVE_TRANSCRIPTION_PATH}`);
 });

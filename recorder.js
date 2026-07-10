@@ -18,6 +18,10 @@ const tabTitle = urlParams.get("tabTitle");
 const detectedLoanId = urlParams.get("loanId");
 const detectedLoanName = urlParams.get("loanName");
 const TRANSCRIPTION_ENDPOINT = "http://localhost:3000/transcribe";
+const LIVE_TRANSCRIPTION_ENDPOINT = TRANSCRIPTION_ENDPOINT.replace(
+  /^http/,
+  "ws"
+).replace(/\/transcribe$/, "/live-transcribe");
 
 let mediaRecorder;
 let tabAudioStream;
@@ -33,6 +37,11 @@ let recordingStartedAt;
 let recordingTimer;
 let linkedLoanId = detectedLoanId || "";
 let isRecordingActive = false;
+let liveSocket;
+let queuedLiveChunks = [];
+let liveTranscriptSegments = [];
+let livePartialTranscript = "";
+let captureCleanupPromise = Promise.resolve();
 
 const setStatus = (message) => {
   statusText.textContent = message;
@@ -91,6 +100,8 @@ const resetRecordingResult = () => {
   downloadLink.removeAttribute("download");
   transcriptPanel.hidden = true;
   transcriptText.textContent = "";
+  liveTranscriptSegments = [];
+  livePartialTranscript = "";
   resetTimer();
 };
 
@@ -154,6 +165,18 @@ const stopCapturedAudio = () => {
     playbackAudioContext.close();
     playbackAudioContext = undefined;
   }
+
+  captureCleanupPromise = new Promise((resolve) => {
+    window.setTimeout(resolve, 500);
+  });
+};
+
+const getCaptureFailureMessage = (error) => {
+  const details = [error?.name, error?.message].filter(Boolean).join(": ");
+
+  return details
+    ? `Could not capture tab and microphone audio. ${details}`
+    : "Could not capture tab and microphone audio. Check the tab and mic permissions.";
 };
 
 const getSupportedMimeType = () => {
@@ -212,6 +235,142 @@ const getTranscriptFromResponse = (data) => {
 const showTranscript = (transcript) => {
   transcriptText.textContent = transcript || "No transcript text was returned.";
   transcriptPanel.hidden = false;
+};
+
+const syncLiveTranscriptPanel = () => {
+  const transcript = [...liveTranscriptSegments, livePartialTranscript]
+    .filter(Boolean)
+    .join(" ");
+
+  if (transcript) {
+    showTranscript(transcript);
+  }
+};
+
+const flushQueuedLiveChunks = () => {
+  if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+
+  queuedLiveChunks.forEach((chunk) => liveSocket.send(chunk));
+  queuedLiveChunks = [];
+};
+
+const handleLiveSocketMessage = (event) => {
+  let data = null;
+
+  try {
+    data = JSON.parse(event.data);
+  } catch (error) {
+    return;
+  }
+
+  if (data.type === "live-ready") {
+    setStatus("Live transcription connected. Recording...");
+    return;
+  }
+
+  if (data.type === "live-transcript") {
+    if (data.isFinal) {
+      liveTranscriptSegments.push(data.transcript);
+      livePartialTranscript = "";
+    } else {
+      livePartialTranscript = data.transcript;
+    }
+
+    syncLiveTranscriptPanel();
+    return;
+  }
+
+  if (data.type === "live-update") {
+    const updatedFields = data.updatedFields || [];
+    const skippedFields = data.skippedFields || [];
+
+    if (updatedFields.length) {
+      setStatus(`Live update confirmed: ${updatedFields.join(", ")}`);
+    } else if (skippedFields.length) {
+      setStatus(
+        `Live update skipped by Salesforce: ${
+          skippedFields[0].message || skippedFields[0].targetField || "no field changed"
+        }`
+      );
+    } else {
+      setStatus("Live update sent, but Salesforce did not change a field.");
+    }
+
+    return;
+  }
+
+  if (data.type === "live-update-skipped") {
+    setStatus(`Live update skipped: ${data.reason}`);
+    return;
+  }
+
+  if (data.type === "live-error") {
+    setStatus(`Live transcription issue: ${data.error}`);
+  }
+};
+
+const closeLiveTranscription = ({ sendStop = true } = {}) => {
+  if (!liveSocket) {
+    queuedLiveChunks = [];
+    return;
+  }
+
+  if (sendStop && liveSocket.readyState === WebSocket.OPEN) {
+    liveSocket.send(JSON.stringify({ type: "stop" }));
+  }
+
+  if ([WebSocket.OPEN, WebSocket.CONNECTING].includes(liveSocket.readyState)) {
+    liveSocket.close();
+  }
+
+  liveSocket = undefined;
+  queuedLiveChunks = [];
+};
+
+const openLiveTranscription = ({ loanId, sourceTitle, mimeType }) => {
+  closeLiveTranscription({ sendStop: false });
+
+  liveTranscriptSegments = [];
+  livePartialTranscript = "";
+  queuedLiveChunks = [];
+  liveSocket = new WebSocket(LIVE_TRANSCRIPTION_ENDPOINT);
+
+  liveSocket.addEventListener("open", () => {
+    liveSocket.send(
+      JSON.stringify({
+        type: "start",
+        loanId,
+        sourceTitle,
+        mimeType
+      })
+    );
+    flushQueuedLiveChunks();
+  });
+
+  liveSocket.addEventListener("message", handleLiveSocketMessage);
+  liveSocket.addEventListener("error", () => {
+    setStatus("Live transcription connection failed. Final transcription will still run on Stop.");
+  });
+  liveSocket.addEventListener("close", () => {
+    liveSocket = undefined;
+  });
+};
+
+const sendLiveAudioChunk = (chunk) => {
+  if (!chunk?.size || !liveSocket) {
+    return;
+  }
+
+  if (liveSocket.readyState === WebSocket.OPEN) {
+    liveSocket.send(chunk);
+    return;
+  }
+
+  if (liveSocket.readyState === WebSocket.CONNECTING) {
+    queuedLiveChunks.push(chunk);
+  }
 };
 
 const getLoanDisplayName = () => {
@@ -379,6 +538,7 @@ const startRecording = async () => {
   setStatus("Requesting tab and microphone audio...");
 
   try {
+    await captureCleanupPromise;
     const tabStreamId = await getFreshTabStreamId();
 
     tabAudioStream = await navigator.mediaDevices.getUserMedia({
@@ -400,6 +560,7 @@ const startRecording = async () => {
     mediaRecorder.addEventListener("dataavailable", (event) => {
       if (event.data.size > 0) {
         recordedChunks.push(event.data);
+        sendLiveAudioChunk(event.data);
       }
     });
 
@@ -407,7 +568,9 @@ const startRecording = async () => {
       stopTimer();
       setRecordingState(false);
       stopCapturedAudio();
+      closeLiveTranscription();
       const recordingBlob = createRecordingPreview();
+      mediaRecorder = undefined;
       isRecordingActive = false;
       syncLoanLinkUi();
       stopButton.disabled = true;
@@ -418,7 +581,12 @@ const startRecording = async () => {
       });
     });
 
-    mediaRecorder.start();
+    openLiveTranscription({
+      loanId: getLoanId(),
+      sourceTitle: tabTitle,
+      mimeType: mediaRecorder.mimeType || mimeType || "audio/webm"
+    });
+    mediaRecorder.start(1000);
     setRecordingState(true);
     startTimer();
     stopButton.disabled = false;
@@ -428,13 +596,14 @@ const startRecording = async () => {
         : "Recording tab and microphone..."
     );
   } catch (error) {
+    closeLiveTranscription({ sendStop: false });
     stopCapturedAudio();
     setRecordingState(false);
     resetTimer();
     isRecordingActive = false;
     syncLoanLinkUi();
     stopButton.disabled = true;
-    setStatus("Could not capture tab and microphone audio. Check the tab and mic permissions.");
+    setStatus(getCaptureFailureMessage(error));
     console.error("Unable to start mixed audio recording:", error);
   }
 };
@@ -454,6 +623,7 @@ stopButton.addEventListener("click", stopRecording);
 
 window.addEventListener("beforeunload", () => {
   stopTimer();
+  closeLiveTranscription();
   stopCapturedAudio();
 
   if (currentRecordingUrl) {
